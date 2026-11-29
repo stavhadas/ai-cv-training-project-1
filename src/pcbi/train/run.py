@@ -34,36 +34,35 @@ from typing import Any
 import numpy as np
 import torch
 import yaml
-from torch import nn
 from torch.utils.data import Subset
 
 from pcbi import smoke
+from pcbi.data.augment import build_mixup_and_loss, build_train_transform
 from pcbi.data.datasets import CLASS_ORDER, CropDataset, make_dataloader
-from pcbi.data.transforms import build_eval_transform, build_train_transform
+from pcbi.data.transforms import build_eval_transform
 from pcbi.eval.artifacts import ARTIFACT_TYPE, PREDS_FILE, artifact_name
 from pcbi.eval.predictions import save_predictions
 from pcbi.train.config import TrainConfig
 from pcbi.train.imbalance import build_criterion, build_sampler, class_counts_from_manifest
 from pcbi.train.loop import train_one_epoch, validate
 from pcbi.train.models import build_model
+from pcbi.train.optim import (
+    SGD_MOMENTUM,
+    build_optimizer,
+    build_scheduler,
+    logged_groups,
+    schedule_steps,
+    steps_per_epoch,
+)
 from pcbi.train.seeding import make_generator, seed_everything
 
 WANDB_GROUP = "s2_first"
-SGD_MOMENTUM = 0.9
 DEFAULT_OUT_DIR = Path("outputs")
 DEFAULT_META = Path("data/manifest_meta.json")
 
 
 def pick_device() -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-
-def build_optimizer(cfg: TrainConfig, model: nn.Module) -> torch.optim.Optimizer:
-    if cfg.optimizer == "sgd":
-        return torch.optim.SGD(model.parameters(), lr=cfg.lr, momentum=SGD_MOMENTUM)
-    if cfg.optimizer == "adam":
-        return torch.optim.Adam(model.parameters(), lr=cfg.lr)
-    raise ValueError(f"unknown optimizer {cfg.optimizer!r}")
 
 
 def accuracy(logits: np.ndarray, labels: np.ndarray) -> float:
@@ -167,10 +166,21 @@ def run_training(
     model, data_config = build_model(cfg.model, pretrained=pretrained)
     model.to(device)
 
-    train_ds = CropDataset(manifest, crops_dir, "train", build_train_transform(data_config))
+    if overfit_batch is not None and cfg.aug is not None:
+        # The overfit check is about memorising exact crops; augmentation would defeat it.
+        print("--overfit-batch: ignoring aug: (no augmentation, no mixup, hard-label loss).")
+        cfg = dataclasses.replace(cfg, aug=None)
+    train_ds = CropDataset(manifest, crops_dir, "train", build_train_transform(cfg, data_config))
     imbalance_cfg = dataclasses.asdict(cfg.imbalance)
     counts = class_counts_from_manifest(train_ds.rows, split="train")
+    # Validation always uses this one: hard labels, no smoothing, so val loss stays comparable.
     criterion = build_criterion(imbalance_cfg, counts, device)
+    mixup_fn, train_criterion = None, criterion
+    if cfg.aug is not None:
+        mixup_fn, train_criterion = build_mixup_and_loss(cfg, criterion.weight)
+    # Mixup/CutMix need full, even batches, so the partial last batch is dropped then (a different
+    # ~6 crops each epoch, as the loader shuffles). Otherwise every train crop is seen every epoch.
+    drop_last = cfg.aug is not None and cfg.aug.mixes
 
     loader_cfg: dict[str, Any] = {
         "batch_size": cfg.batch_size,
@@ -197,22 +207,48 @@ def run_training(
             shuffle=sampler is None,
             sampler=sampler,
             generator=make_generator(cfg.seed),
+            drop_last=drop_last,
         )
         val_ds = CropDataset(manifest, crops_dir, "val", build_eval_transform(data_config))
         eval_loader = make_dataloader(val_ds, loader_cfg, seed=cfg.seed)
         eval_name = "val"
 
-    optimizer = build_optimizer(cfg, model)
+    optimizer = build_optimizer(model, cfg)
+    accum_steps = cfg.train.accum_steps
+    # The loop follows the loader: with drop_last it also drops a partial last accumulation group.
+    spe = steps_per_epoch(
+        len(train_loader.dataset), train_loader.batch_size, accum_steps, drop_last
+    )
+    if spe == 0:
+        raise ValueError(
+            f"0 optimizer steps per epoch: {len(train_loader.dataset)} train crops cannot fill one "
+            f"batch of {train_loader.batch_size} x accum {accum_steps} with drop_last."
+        )
+    scheduler = build_scheduler(optimizer, cfg, spe)
+    warmup_steps, total_steps = schedule_steps(cfg, spe)
+    amp = cfg.train.amp and device.type == "cuda"
+    if cfg.train.amp and not amp:
+        print("train.amp is on but there is no CUDA device; training in full precision.")
+    scaler = torch.amp.GradScaler("cuda", enabled=amp)
+    lr_groups = logged_groups(optimizer)
 
     run_config = {
         **dataclasses.asdict(cfg),
-        "momentum": SGD_MOMENTUM if cfg.optimizer == "sgd" else None,
+        "momentum": SGD_MOMENTUM if cfg.optim is None and cfg.optimizer == "sgd" else None,
+        "amp_active": amp,
+        "drop_last": drop_last,
+        "steps_per_epoch": spe,
+        "warmup_steps": warmup_steps,
+        "total_steps": total_steps,
         "max_steps": max_steps,
         "overfit_batch": overfit_batch,
         "device": device.type,
         "split_hash": split_hash(),
         "class_counts_train": dict(zip(CLASS_ORDER, counts.tolist(), strict=True)),
     }
+    if cfg.optim is not None:
+        # Unused under optim: (AdamW, optim.lr); leaving them in would suggest SGD at 0.01.
+        del run_config["optimizer"], run_config["lr"]
     if sweep:
         run_config["sweep"] = dict(sweep)
     run_tags = list(dict.fromkeys(tags or []))  # de-duplicated, order kept
@@ -233,38 +269,67 @@ def run_training(
         (run_dir / "config.yaml").write_text(yaml.safe_dump(run_config), encoding="utf-8")
 
         run.define_metric("epoch")
-        run.define_metric("*", step_metric="epoch")
+        run.define_metric("opt_step")
+        run.define_metric("lr/*", step_metric="opt_step")
+        run.define_metric("train/*", step_metric="epoch")
+        run.define_metric("val/*", step_metric="epoch")
 
         print(
             f"device {device.type} | train {len(train_loader.dataset)} | "
-            f"{eval_name} {len(eval_loader.dataset)} | imbalance {cfg.imbalance.mode}"
+            f"{eval_name} {len(eval_loader.dataset)} | imbalance {cfg.imbalance.mode} | "
+            f"{spe} optimizer steps/epoch, {total_steps} total, {warmup_steps} warmup | "
+            f"amp {amp} | accum {accum_steps}"
         )
 
-        steps_done = 0
+        steps_done = 0  # the global optimizer step count
+
+        def log_lr() -> None:
+            # At opt_step k: the LR that (0-based) optimizer step k uses, as `pcbi lr-plot` shows.
+            lrs = {f"lr/group_{n}": optimizer.param_groups[i]["lr"] for n, i in lr_groups.items()}
+            run.log({"opt_step": steps_done, **lrs})
 
         def count_step(step: int, loss: float) -> None:
             nonlocal steps_done
-            steps_done += 1
+            steps_done += 1  # the scheduler has already stepped: this is the next step's LR
+            log_lr()
+
+        log_lr()
 
         val = None
         for epoch in range(1, cfg.epochs + 1):
             loader = train_loader
             if max_steps is not None:
                 # `train_one_epoch` takes any iterable, so the budget is enforced from out here.
-                loader = itertools.islice(train_loader, max_steps - steps_done)
-            train = train_one_epoch(model, loader, optimizer, criterion, device, on_step=count_step)
+                # It counts micro-batches, so the optimizer-step budget is scaled by accum_steps.
+                loader = itertools.islice(train_loader, (max_steps - steps_done) * accum_steps)
+            train = train_one_epoch(
+                model,
+                loader,
+                optimizer,
+                train_criterion,
+                device,
+                on_step=count_step,
+                scheduler=scheduler,
+                scaler=scaler,
+                amp=amp,
+                accum_steps=accum_steps,
+                drop_last=drop_last,
+                mixup_fn=mixup_fn,
+            )
+            imgs_per_sec = train.samples_seen / train.seconds if train.seconds > 0 else 0.0
 
             val = validate(model, eval_loader, criterion, device)
             val_acc = accuracy(val.logits, val.labels)
             print(
                 f"epoch {epoch:>3}/{cfg.epochs}  train loss {train.mean_loss:.4f}  "
                 f"{eval_name} loss {val.mean_loss:.4f}  {eval_name} acc {val_acc:.3f}  "
-                f"({train.seconds:.1f}s)"
+                f"({train.seconds:.1f}s, {imgs_per_sec:.0f} img/s)"
             )
             run.log(
                 {
                     "epoch": epoch,
                     "train/loss": train.mean_loss,
+                    "train/imgs_per_sec": imgs_per_sec,
                     "val/loss": val.mean_loss,
                     "val/acc": val_acc,
                 }

@@ -108,3 +108,88 @@ def test_a_wrongly_typed_value_is_rejected(tmp_path):
 def test_invalid_values_are_rejected(tmp_path, text, match):
     with pytest.raises(ValueError, match=match):
         load_config(write_yaml(tmp_path, text))
+
+
+# --- Stage 4: the optim: and train: sections -----------------------------------------------------
+
+RECIPE_CONFIG = REPO_ROOT / "configs" / "recipe_v1.yaml"
+
+
+def test_a_config_without_optim_keeps_the_stage_2_defaults():
+    cfg = load_config(SHIPPED_CONFIG)
+    assert cfg.optim is None
+    assert (cfg.train.amp, cfg.train.accum_steps) == (False, 1)
+
+
+def test_the_recipe_config_loads_and_its_epochs_drive_the_run():
+    cfg = load_config(RECIPE_CONFIG)
+    assert cfg.optim is not None
+    assert (cfg.optim.lr, cfg.optim.layer_decay, cfg.optim.warmup_epochs) == (5e-4, 0.75, 3)
+    assert cfg.epochs == cfg.optim.epochs == 40
+    assert cfg.train.amp is True
+
+
+@pytest.mark.parametrize("key", ["lr: 0.01", "epochs: 5", "optimizer: adam"])
+def test_optim_together_with_a_top_level_optimizer_key_is_rejected(tmp_path, key):
+    with pytest.raises(ValueError, match="optim"):
+        load_config(write_yaml(tmp_path, f"{key}\noptim:\n  lr: 0.001\n"))
+
+
+def test_a_top_level_override_on_an_optim_config_is_rejected():
+    with pytest.raises(ValueError, match="optim"):
+        load_config(RECIPE_CONFIG, ["lr=0.1"])
+
+
+def test_an_unknown_optim_key_fails_loudly(tmp_path):
+    with pytest.raises(ConfigKeyError):
+        load_config(write_yaml(tmp_path, "optim:\n  learning_rate: 0.001\n"))
+
+
+@pytest.mark.parametrize(
+    "text, match",
+    [
+        ("optim:\n  layer_decay: 1.5\n", "layer_decay"),
+        ("optim:\n  epochs: 3\n  warmup_epochs: 3\n", "warmup_epochs"),
+        ("optim:\n  min_lr_ratio: 2\n", "min_lr_ratio"),
+        ("train:\n  accum_steps: 0\n", "accum_steps"),
+    ],
+)
+def test_invalid_stage_4_values_are_rejected(tmp_path, text, match):
+    with pytest.raises(ValueError, match=match):
+        load_config(write_yaml(tmp_path, text))
+
+
+def test_the_recipe_config_has_an_aug_section():
+    cfg = load_config(RECIPE_CONFIG)
+    assert cfg.aug is not None
+    assert cfg.aug.scale == [0.6, 1.0] and cfg.aug.mixes
+    assert load_config(SHIPPED_CONFIG).aug is None
+
+
+def test_an_unknown_aug_key_fails_loudly(tmp_path):
+    with pytest.raises(ConfigKeyError):
+        load_config(write_yaml(tmp_path, "aug:\n  mixup: 0.2\n"))
+
+
+@pytest.mark.parametrize(
+    "text, match",
+    [
+        ("aug:\n  scale: [0.9, 0.5]\n", "scale"),
+        ("aug:\n  scale: [0.5, 1.5]\n", "scale"),
+        ("aug:\n  ratio: [1.0]\n", "ratio"),
+        ("aug:\n  hflip: 1.5\n", "hflip"),
+        ("aug:\n  mixup_alpha: -1\n", "mixup_alpha"),
+        ("aug:\n  label_smoothing: 1.0\n", "label_smoothing"),
+        ("aug:\n  rand_augment: m9\n", "rand_augment"),
+    ],
+)
+def test_invalid_aug_values_are_rejected(tmp_path, text, match):
+    with pytest.raises(ValueError, match=match):
+        load_config(write_yaml(tmp_path, text))
+
+
+def test_a_bare_aug_section_switches_nothing_on(tmp_path):
+    aug = load_config(write_yaml(tmp_path, "aug: {}\n")).aug
+    assert aug is not None
+    assert (aug.hflip, aug.vflip, aug.scale, aug.rand_augment) == (0.0, 0.0, [1.0, 1.0], None)
+    assert (aug.mixup_alpha, aug.cutmix_alpha, aug.label_smoothing, aug.mixes) == (0, 0, 0, False)

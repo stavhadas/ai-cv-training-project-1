@@ -188,6 +188,7 @@ def make_dataloader(
     shuffle: bool = False,
     sampler: Sampler | None = None,
     generator: torch.Generator | None = None,
+    drop_last: bool = False,
 ) -> DataLoader:
     """Wrap a `CropDataset` in a `DataLoader` whose behaviour is a function of `seed` alone.
 
@@ -195,10 +196,12 @@ def make_dataloader(
     reported: val and test must yield the same order every run or their scores are not comparable.
     Only the training loader passes `shuffle=True`.
 
-    `drop_last=False` always. Dropping a partial final batch is a common training convenience, but
-    on val and test it silently discards up to a batch of examples and quietly changes the
+    `drop_last=False` by default, and val and test must keep it that way. Dropping a partial final
+    batch on val or test silently discards up to a batch of examples and quietly changes the
     denominator of every metric. With 82 val crops and a batch of 32, that would be 18 crops
-    disappearing from a score without anything saying so.
+    disappearing from a score without anything saying so. Only the *train* loader may pass
+    ``drop_last=True``, under Mixup/CutMix, where every batch must be full and even (timm pairs
+    sample i with sample B-1-i).
 
     `sampler` replaces shuffling outright (e.g. `imbalance.build_sampler`'s weighted sampler), so
     passing it together with `shuffle=True` is refused rather than left to torch's terser error.
@@ -221,7 +224,7 @@ def make_dataloader(
         num_workers=cfg.get("num_workers", 0),
         pin_memory=cfg.get("pin_memory", False),
         persistent_workers=bool(cfg.get("num_workers", 0)) and cfg.get("persistent_workers", False),
-        drop_last=False,
+        drop_last=drop_last,
         generator=generator,
         worker_init_fn=worker_init_fn,
     )

@@ -9,6 +9,14 @@ into it raises on any key the schema doesn't declare — a typo like ``learning_
 Values are checked too (an unknown optimizer or imbalance mode, a non-positive lr), so a bad value
 fails here rather than three layers into training.
 
+**Stage 4: the ``optim:`` section switches the recipe.** Without it, a config trains exactly as in
+Stages 2-3: the top-level ``optimizer`` (SGD with momentum, or Adam) at a constant ``lr`` for
+``epochs``. With it, training uses AdamW with optional layer-wise LR decay and a warmup + cosine
+schedule (`pcbi.train.optim`), and ``optim.lr`` / ``optim.epochs`` are the values that count. A
+config may not set both: top-level ``lr``, ``epochs`` or ``optimizer`` next to ``optim:`` is
+rejected, so there is never a question of which one won. The ``train:`` section (AMP, gradient
+accumulation) applies to either path; its defaults are the Stage 2 loop.
+
 `ImbalanceConfig` is exactly the ``imbalance:`` section `pcbi.train.imbalance` expects, so a caller
 passes ``dataclasses.asdict(cfg.imbalance)`` straight to `build_criterion` / `build_sampler`.
 """
@@ -32,6 +40,99 @@ class ImbalanceConfig:
 
 
 @dataclass
+class OptimConfig:
+    """AdamW + warmup-cosine. The defaults are a constant LR with no weight decay or LLRD."""
+
+    lr: float = 5e-4
+    weight_decay: float = 0.0
+    layer_decay: float | None = None  # null: every param group gets the same LR
+    warmup_epochs: int = 0
+    epochs: int = 10
+    min_lr_ratio: float = 1.0  # final LR / peak LR; 1.0 means no decay at all
+
+    def __post_init__(self) -> None:
+        if self.lr <= 0:
+            raise ValueError(f"optim.lr must be positive, got {self.lr}.")
+        if self.weight_decay < 0:
+            raise ValueError(f"optim.weight_decay must be non-negative, got {self.weight_decay}.")
+        if self.layer_decay is not None and not 0 < self.layer_decay <= 1:
+            raise ValueError(
+                f"optim.layer_decay must be in (0, 1] or null, got {self.layer_decay}."
+            )
+        if self.epochs < 1:
+            raise ValueError(f"optim.epochs must be at least 1, got {self.epochs}.")
+        if not 0 <= self.warmup_epochs < self.epochs:
+            raise ValueError(
+                f"optim.warmup_epochs must be in [0, optim.epochs), got {self.warmup_epochs}."
+            )
+        if not 0 <= self.min_lr_ratio <= 1:
+            raise ValueError(f"optim.min_lr_ratio must be in [0, 1], got {self.min_lr_ratio}.")
+
+
+@dataclass
+class TrainLoopConfig:
+    """How `train_one_epoch` runs: fp16 autocast, and micro-batches per optimizer step."""
+
+    amp: bool = False
+    accum_steps: int = 1
+
+    def __post_init__(self) -> None:
+        if self.accum_steps < 1:
+            raise ValueError(f"train.accum_steps must be at least 1, got {self.accum_steps}.")
+
+
+@dataclass
+class AugConfig:
+    """Train-side augmentation (`pcbi.data.augment`). Absent: train on the eval pipeline.
+
+    Every key defaults to off, so each augmentation is switched on explicitly in the YAML.
+    """
+
+    rand_augment: str | None = None  # a timm RandAugment string, e.g. "rand-m7-mstd0.5-inc1"
+    scale: list[float] = field(default_factory=lambda: [1.0, 1.0])  # crop area; [1, 1] = no crop
+    ratio: list[float] = field(default_factory=lambda: [1.0, 1.0])  # crops are square: keep them
+    hflip: float = 0.0  # flip probabilities
+    vflip: float = 0.0
+    mixup_alpha: float = 0.0  # 0 = off
+    cutmix_alpha: float = 0.0  # 0 = off
+    mix_prob: float = 1.0  # chance a batch is mixed at all
+    switch_prob: float = 0.5  # with both on: chance of CutMix instead of Mixup
+    label_smoothing: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name, low_bound, high_bound in (("scale", 0.0, 1.0), ("ratio", 0.0, None)):
+            pair = list(getattr(self, name))
+            if len(pair) != 2 or not low_bound < pair[0] <= pair[1]:
+                raise ValueError(
+                    f"aug.{name} must be [low, high] with 0 < low <= high, got {pair}."
+                )
+            if high_bound is not None and pair[1] > high_bound:
+                raise ValueError(f"aug.{name} must not exceed {high_bound}, got {pair}.")
+        for name in ("hflip", "vflip", "mix_prob", "switch_prob"):
+            if not 0.0 <= getattr(self, name) <= 1.0:
+                raise ValueError(f"aug.{name} must be in [0, 1], got {getattr(self, name)}.")
+        for name in ("mixup_alpha", "cutmix_alpha"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"aug.{name} must be non-negative, got {getattr(self, name)}.")
+        if not 0.0 <= self.label_smoothing < 1.0:
+            raise ValueError(f"aug.label_smoothing must be in [0, 1), got {self.label_smoothing}.")
+        if self.rand_augment is not None and not self.rand_augment.startswith("rand-"):
+            raise ValueError(
+                f"aug.rand_augment must be a timm RandAugment string starting with 'rand-', "
+                f"got {self.rand_augment!r}."
+            )
+
+    @property
+    def mixes(self) -> bool:
+        """Whether batches are mixed (Mixup or CutMix), i.e. whether targets become soft."""
+        return self.mixup_alpha > 0 or self.cutmix_alpha > 0
+
+
+# Top-level keys that `optim:` replaces; setting both is ambiguous.
+LEGACY_OPTIM_KEYS = ("optimizer", "lr", "epochs")
+
+
+@dataclass
 class TrainConfig:
     model: str = "resnet50.a1_in1k"
     optimizer: str = "sgd"
@@ -41,10 +142,16 @@ class TrainConfig:
     imbalance: ImbalanceConfig = field(default_factory=ImbalanceConfig)
     num_workers: int = 2
     seed: int = 0
+    optim: OptimConfig | None = None  # None: the Stage 2 optimizer at a constant LR
+    train: TrainLoopConfig = field(default_factory=TrainLoopConfig)
+    aug: AugConfig | None = None  # None: the train split goes through the eval pipeline
 
     def __post_init__(self) -> None:
         # Runs when OmegaConf turns the merged config back into this dataclass (`to_object`), so
         # these checks see the final, YAML-overridden values.
+        if isinstance(self.optim, OptimConfig):
+            # One epoch count for the loop, the scheduler and the logged config alike.
+            self.epochs = self.optim.epochs
         if self.optimizer not in OPTIMIZERS:
             raise ValueError(f"optimizer must be one of {OPTIMIZERS}, got {self.optimizer!r}.")
         if self.lr <= 0:
@@ -80,8 +187,18 @@ def load_config(path: str | Path, overrides: Sequence[str] = ()) -> TrainConfig:
     Raises:
         omegaconf.errors.ConfigKeyError: the YAML has a key the schema doesn't declare.
         omegaconf.errors.ValidationError: a value has the wrong type (e.g. ``epochs: many``).
-        ValueError: a value is the right type but not an allowed one (e.g. ``optimizer: rmsprop``).
+        ValueError: a value is the right type but not an allowed one (e.g. ``optimizer: rmsprop``),
+            or ``optim:`` is combined with a top-level ``lr`` / ``epochs`` / ``optimizer``.
     """
     schema = OmegaConf.structured(TrainConfig)
-    merged = OmegaConf.merge(schema, OmegaConf.load(path), OmegaConf.from_dotlist(list(overrides)))
-    return OmegaConf.to_object(merged)
+    loaded = OmegaConf.load(path)
+    dotlist = OmegaConf.from_dotlist(list(overrides))
+    named = set(loaded.keys()) | set(dotlist.keys())
+    if "optim" in named:
+        clash = [key for key in LEGACY_OPTIM_KEYS if key in named]
+        if clash:
+            raise ValueError(
+                f"{', '.join(clash)} cannot be set together with optim:; "
+                f"use optim.lr / optim.epochs (optim: always means AdamW)."
+            )
+    return OmegaConf.to_object(OmegaConf.merge(schema, loaded, dotlist))

@@ -220,3 +220,86 @@ def test_validate_puts_the_model_in_eval_mode():
     validate(model, make_loader(8, 4), nn.CrossEntropyLoss(), DEVICE)
 
     assert not model.training
+
+
+# --- Stage 4: gradient accumulation, scheduler and the EMA hook -----------------------------------
+
+
+@pytest.mark.parametrize("drop_last, expected_steps", [(False, 2), (True, 1)])
+def test_accumulation_steps_once_per_group_and_handles_the_partial_last_group(
+    drop_last, expected_steps
+):
+    model = make_model()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    calls: list[int] = []
+
+    result = train_one_epoch(
+        model,
+        make_loader(n=10, batch_size=4),  # 3 micro-batches: one full group of 2, one partial
+        optimizer,
+        nn.CrossEntropyLoss(),
+        DEVICE,
+        accum_steps=2,
+        drop_last=drop_last,
+        on_optimizer_step=calls.append,
+    )
+
+    assert result.optimizer_steps == expected_steps
+    assert calls == list(range(expected_steps))
+    assert result.samples_seen == 10  # every micro-batch still counts towards the loss
+    assert all(p.grad is None for p in model.parameters())  # nothing left over for next epoch
+
+
+def test_the_scheduler_steps_once_per_optimizer_step_not_per_micro_batch():
+    model = make_model()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0)
+
+    result = train_one_epoch(
+        model,
+        make_loader(n=16, batch_size=2),  # 8 micro-batches
+        optimizer,
+        nn.CrossEntropyLoss(),
+        DEVICE,
+        scheduler=scheduler,
+        accum_steps=4,
+    )
+
+    assert result.optimizer_steps == 2
+    assert scheduler.last_epoch == 2
+
+
+def test_amp_without_cuda_falls_back_to_full_precision_with_a_warning():
+    model = make_model()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    with pytest.warns(UserWarning, match="AMP needs CUDA"):
+        result = train_one_epoch(
+            model, make_loader(8, 4), optimizer, nn.CrossEntropyLoss(), DEVICE, amp=True
+        )
+
+    assert result.optimizer_steps == 2
+    assert np.isfinite(result.mean_loss)
+
+
+def test_a_mixup_fn_and_a_soft_target_loss_train_together():
+    from pcbi.data.augment import WeightedSoftTargetCrossEntropy
+
+    def mix(images, labels):  # a stand-in mixer: drop one sample, return one-hot soft targets
+        images, labels = images[:-1], labels[:-1]
+        return images, nn.functional.one_hot(labels, NUM_CLASSES).float()
+
+    model = make_model()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    result = train_one_epoch(
+        model,
+        make_loader(n=8, batch_size=4),
+        optimizer,
+        WeightedSoftTargetCrossEntropy(),
+        DEVICE,
+        mixup_fn=mix,
+    )
+
+    assert result.samples_seen == 6  # what the mixer kept, not what the loader sent
+    assert result.optimizer_steps == 2
+    assert np.isfinite(result.mean_loss)

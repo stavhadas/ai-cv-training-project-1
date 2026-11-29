@@ -183,6 +183,16 @@ def test_the_loader_never_drops_a_partial_batch(crops):
     assert sum(len(batch) for batch in loader.batch_sampler) == len(dataset)
 
 
+def test_only_an_explicit_drop_last_drops_the_partial_batch(crops):
+    """The train loader opts in under Mixup/CutMix, which need full, even batches."""
+    manifest, crops_dir = crops
+    dataset = datasets_mod.CropDataset(manifest, crops_dir, split="val")  # 3 crops
+    batch = len(dataset) - 1  # one full batch plus a partial one of a single crop
+    loader = datasets_mod.make_dataloader(dataset, {"batch_size": batch}, drop_last=True)
+    assert loader.drop_last is True
+    assert [len(b) for b in loader.batch_sampler] == [batch]
+
+
 def test_the_loader_is_seeded_from_the_given_seed(crops):
     manifest, crops_dir = crops
     dataset = datasets_mod.CropDataset(manifest, crops_dir, split="train")
@@ -216,12 +226,6 @@ def test_interpolation_is_mapped_from_timms_string():
 def test_an_unknown_interpolation_is_refused():
     with pytest.raises(ValueError, match="unknown interpolation"):
         transforms_mod.interpolation_mode({"interpolation": "magic"})
-
-
-def test_augmentation_is_refused_until_stage_3():
-    """The train pipeline is eval plus shuffling for now, and says so rather than ignoring it."""
-    with pytest.raises(NotImplementedError, match="Stage 3"):
-        transforms_mod.build_train_transform(FAKE_CONFIG, {"hflip": 0.5})
 
 
 # --- the two gapped bodies ---------------------------------------------------------------------
@@ -324,7 +328,7 @@ def test_train_with_no_augmentation_is_exactly_the_eval_pipeline(crops):
     manifest, crops_dir = crops
     image = Image.new("RGB", (CROP_SIDE, CROP_SIDE), (90, 90, 90))
 
-    train = transforms_mod.build_train_transform(FAKE_CONFIG, {})
+    train = transforms_mod.build_train_transform(FAKE_CONFIG)
     evaluation = transforms_mod.build_eval_transform(FAKE_CONFIG)
     assert torch.equal(train(image), evaluation(image))
 

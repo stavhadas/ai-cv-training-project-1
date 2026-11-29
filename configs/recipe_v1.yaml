@@ -1,0 +1,35 @@
+# Stage 4: the fine-tuning recipe. The `optim:` section switches training to AdamW with layer-wise
+# LR decay and a warmup + cosine schedule; top-level `optimizer`, `lr` and `epochs` are not allowed
+# next to it (see `pcbi.train.config`). Plot the schedule with
+#   pcbi lr-plot --config configs/recipe_v1.yaml
+model: resnet50.a1_in1k   # full pretrained tag, so every rerun starts from identical weights
+batch_size: 32            # micro-batch; the effective batch is batch_size * train.accum_steps
+num_workers: 2
+seed: 0
+imbalance:
+  # Stage 3's best option on macro recall (notes/s3.md).
+  mode: class_weighted_loss
+  weight_scheme: inverse_freq
+  beta: 0.999
+optim:
+  lr: 5.0e-4              # peak LR, reached at the end of warmup; the head's LR under LLRD
+  weight_decay: 0.05      # norms and biases are excluded (timm default)
+  layer_decay: 0.75       # each layer further from the head gets 0.75x the LR of the next one
+  warmup_epochs: 3
+  epochs: 40
+  min_lr_ratio: 0.01      # the cosine ends at 1% of the peak
+train:
+  amp: true               # fp16 autocast + GradScaler; ignored (with a warning) without CUDA
+  accum_steps: 1
+aug:
+  # Train side only; val keeps the deterministic eval pipeline and the hard-label loss.
+  rand_augment: rand-m7-mstd0.5-inc1  # mild: its colour ops (posterize, solarize) touch solder colour
+  scale: [0.6, 1.0]       # random-resized-crop area; timm's 0.08 would crop the joint away
+  ratio: [1.0, 1.0]       # crops are square and a joint's shape is class signal: no aspect jitter
+  hflip: 0.5              # solder joints have no canonical orientation
+  vflip: 0.5
+  mixup_alpha: 0.2
+  cutmix_alpha: 0.0       # off: a pasted patch in a tight crop can cover or import the defect
+  mix_prob: 1.0
+  switch_prob: 0.5
+  label_smoothing: 0.1    # applied inside Mixup's soft targets

@@ -17,9 +17,9 @@ Two pipelines, deliberately separate:
 - **eval** is what val and test are measured through. It must be deterministic — the same crop must
   produce the same tensor on every call, in every process, forever — or a number cannot be compared
   against the one recorded last week.
-- **train** may be stochastic. Today it is not: with an empty `aug_cfg` it returns the eval
-  pipeline, so the first Stage 2 runs differ from eval only in shuffling. Augmentation arrives in
-  Stage 3 and belongs *here*, in the train branch, never in the eval one.
+- **train** without augmentation is the eval pipeline, so a run with no ``aug:`` section differs
+  from eval only in shuffling. Augmentation (Stage 4) lives in `pcbi.data.augment`, on the train
+  side only, never in the eval pipeline.
 """
 
 from __future__ import annotations
@@ -128,81 +128,23 @@ def build_eval_transform(data_config: dict[str, Any]) -> Callable:
     # === END YOUR CODE ===
 
 
-def build_train_transform(
-    data_config: dict[str, Any], aug_cfg: dict[str, Any] | None = None
-) -> Callable:
-    """The training pipeline. With no augmentation configured, this is exactly the eval pipeline.
+def build_train_transform(data_config: dict[str, Any]) -> Callable:
+    """The training pipeline *without* augmentation: exactly the eval pipeline.
+
+    Used for every config with no ``aug:`` section (see `pcbi.data.augment.build_train_transform`,
+    which is what `pcbi train` calls). Returning eval verbatim is deliberate: such a run differs
+    from evaluation only in shuffling, so if train and val diverge, the cause is the model or the
+    split and not a preprocessing difference nobody chose.
+
+    Augmentation (random-resized crop, flips, RandAugment, Mixup/CutMix) lives in
+    `pcbi.data.augment`, never here and never in `build_eval_transform`: an augmentation reaching
+    the eval pipeline would make val and test stochastic, and a stochastic val score cannot be
+    compared against one recorded last week.
 
     Args:
         data_config: timm's resolved data config, passed through to `build_eval_transform`.
-        aug_cfg: augmentation settings. Empty or ``None`` today; Stage 3 work.
 
     Returns:
-        A callable with the same contract as `build_eval_transform` — PIL in, normalized float32
-        ``(3, H, W)`` tensor out. Unlike the eval one it is allowed to be stochastic, and once
-        augmentation lands it will be.
-
-    Returning eval verbatim when `aug_cfg` is empty is deliberate rather than a placeholder: the
-    first Stage 2 runs should differ from evaluation only in shuffling, so that if train and val
-    diverge, the cause is the model or the split and not a preprocessing difference nobody chose.
-    Augmentation is a change you make on purpose, measure, and keep or discard — not a default.
-
-    **The one rule when Stage 3 arrives.** Whatever goes in the augmented branch stays on the train
-    side. An augmentation reaching the eval pipeline makes val and test stochastic, and a
-    stochastic val score cannot be compared against one recorded last week — which is the single
-    thing the frozen split exists to make possible. Anything added also needs recording in the run
-    config, or the score it produces cannot be reproduced.
-
-    ## Third-party pieces worth knowing
-
-    All verified present in this project's pinned versions (torchvision 0.29, timm 1.0.29).
-
-    **Geometric** — `v2.RandomResizedCrop` (scale/ratio jitter; replaces the plain resize rather
-    than following it), `v2.RandomHorizontalFlip`, `v2.RandomVerticalFlip`, `v2.RandomRotation`,
-    `v2.RandomAffine`.
-
-    Both flips are unusually safe here: a solder joint has no canonical orientation, and the
-    dataset already contains each component under two lighting directions. Rotation is less free
-    than it looks — the crop is tight, so a large angle pulls background in at the corners.
-
-    **Photometric** — `v2.ColorJitter` (brightness/contrast/saturation/hue), `v2.GaussianBlur`,
-    `v2.GaussianNoise`. Relevant because V2 and V2.1 differ precisely in illumination; mild
-    brightness and contrast jitter is simulating a real source of variation rather than inventing
-    one. Heavy saturation or hue shifts are riskier — solder colour carries class signal.
-
-    **Policies** — `v2.RandAugment`, `v2.TrivialAugmentWide`, `v2.AutoAugment`. Pre-tuned schedules
-    that replace a hand-picked stack with one knob. Tuned on ImageNet, so they include operations
-    (posterise, solarise) with no physical meaning on a macro shot of solder.
-
-    **Batch-level, not per-sample** — `v2.MixUp`, `v2.CutMix`. These mix *two labelled examples*,
-    so they need the labels and belong in the collate function or the training step, not in this
-    per-image pipeline. `v2.RandomErasing` is per-sample but must run *after* normalization.
-
-    **Composition** — `v2.RandomApply` (run a sub-pipeline with probability p), `v2.RandomChoice`
-    (pick one of several).
-
-    **timm's own** — `timm.data.create_transform` builds a whole train pipeline from a config in
-    one call and is the path of least resistance if you want timm's defaults instead of a
-    hand-built stack; `timm.data.Mixup` and `timm.data.FastCollateMixup` are its mixup/cutmix
-    implementations, designed to sit in the collate; `timm.data.rand_augment_transform` builds a
-    RandAugment policy from timm's config string.
-
-    A caution on `create_transform`: it builds its own resize and normalization from the same
-    `data_config`, so calling it *and* the eval pipeline would resize twice. It is an alternative
-    to this function's body, not an addition to it.
+        The `build_eval_transform` callable: PIL in, normalized float32 ``(3, H, W)`` tensor out.
     """
-    if aug_cfg:
-        # TODO(stage-3): build the augmented pipeline here — random resized crop, horizontal and
-        # vertical flip (solder joints have no canonical orientation), light colour jitter for the
-        # two lighting directions, and possibly mixup/cutmix at the batch level rather than here.
-        #
-        # Whatever lands here must stay on the *train* side. An augmentation that reaches the eval
-        # pipeline makes val and test stochastic, and a stochastic val score cannot be compared
-        # against a previously recorded one — which is the single thing the frozen split exists to
-        # make possible. Anything added here also needs recording in the run config, or a score
-        # becomes impossible to reproduce.
-        raise NotImplementedError(
-            f"augmentation is Stage 3 work; got aug_cfg={sorted(aug_cfg)}. "
-            f"Pass an empty aug_cfg to train with the eval pipeline."
-        )
     return build_eval_transform(data_config)

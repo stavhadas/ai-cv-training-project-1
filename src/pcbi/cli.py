@@ -748,6 +748,9 @@ def train(
     tag: list[str] = typer.Option(
         [], "--tag", help="W&B tag for filtering runs later. Repeat for several: --tag a --tag b."
     ),
+    amp: bool | None = typer.Option(
+        None, "--amp/--no-amp", help="fp16 mixed precision (CUDA only). Defaults to train.amp."
+    ),
 ) -> None:
     """Train a classifier on the crops, validating every epoch; log to the given W&B group."""
     import dataclasses
@@ -785,6 +788,8 @@ def train(
         cfg = config_mod.load_config(config)
         if seed is not None:
             cfg = dataclasses.replace(cfg, seed=seed)  # re-runs the config's value checks
+        if amp is not None:
+            cfg = dataclasses.replace(cfg, train=dataclasses.replace(cfg.train, amp=amp))
     except (ValueError, OmegaConfBaseException) as exc:
         typer.echo(f"{config}: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -805,6 +810,106 @@ def train(
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
     typer.echo(f"wrote {run_dir}")
+
+
+@app.command(name="lr-plot")
+def lr_plot(
+    config: Path = typer.Option(..., "--config", help="Experiment YAML."),
+    out: Path = typer.Option(Path("reports/lr.png"), help="Where to write the plot."),
+    manifest: Path = typer.Option(
+        DEFAULT_MANIFEST, help="manifest.csv; its train rows set the steps per epoch."
+    ),
+) -> None:
+    """Plot the LR schedule of a config (first, middle, last param group) without training."""
+    import csv
+
+    from omegaconf.errors import OmegaConfBaseException
+
+    from pcbi.train import config as config_mod
+    from pcbi.train import optim as optim_mod
+    from pcbi.train.models import build_model
+
+    for path, what in ((config, "config"), (manifest, "manifest")):
+        if not path.is_file():
+            typer.echo(f"No such {what}: {path}", err=True)
+            raise typer.Exit(code=1)
+    try:
+        cfg = config_mod.load_config(config)
+    except (ValueError, OmegaConfBaseException) as exc:
+        typer.echo(f"{config}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    with manifest.open(newline="", encoding="utf-8") as handle:
+        num_train = sum(row["split"] == "train" for row in csv.DictReader(handle))
+    if num_train == 0:
+        typer.echo(f"{manifest} has no train rows.", err=True)
+        raise typer.Exit(code=1)
+    # Same rule as `pcbi train`: the train loader keeps its partial last batch.
+    spe = optim_mod.steps_per_epoch(
+        num_train, cfg.batch_size, cfg.train.accum_steps, drop_last=False
+    )
+    warmup, total = optim_mod.schedule_steps(cfg, spe)
+
+    model, _ = build_model(cfg.model, pretrained=False)  # only the parameter layout matters
+    trace, scales = optim_mod.lr_trace(model, cfg, spe)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    optim_mod.save_lr_plot(trace, scales, warmup, out, f"{config.name}: {cfg.model}")
+
+    typer.echo(
+        f"{num_train} train crops, batch {cfg.batch_size} x accum {cfg.train.accum_steps}: "
+        f"{spe} optimizer steps/epoch, {total} total, {warmup} warmup"
+    )
+    for name, lrs in trace.items():
+        typer.echo(
+            f"  group {name:<5} lr_scale {scales[name]:.4g}  "
+            f"peak {max(lrs):.3e}  last {lrs[-1]:.3e}"
+        )
+    typer.echo(f"wrote {out}")
+
+
+@app.command(name="aug-gallery")
+def aug_gallery(
+    config: Path = typer.Option(..., "--config", help="Experiment YAML with an aug: section."),
+    n: int = typer.Option(16, "--n", help="Augmented images in the first grid: 4 crops x n/4."),
+    out: Path = typer.Option(Path("reports/aug"), help="Folder for the two grids."),
+    manifest: Path = typer.Option(DEFAULT_MANIFEST, help="manifest.csv from `pcbi make-crops`."),
+    crops_dir: Path = typer.Option(DEFAULT_CROPS_DIR, help="Folder holding the crop PNGs."),
+    seed: int = typer.Option(0, "--seed", help="Seed for the crop picks and the random draws."),
+) -> None:
+    """Draw augmented train crops, and mixed pairs with their soft labels, from a config."""
+    from omegaconf.errors import OmegaConfBaseException
+
+    from pcbi.data import aug_gallery as aug_gallery_mod
+    from pcbi.train import config as config_mod
+    from pcbi.train.models import build_model
+
+    for path, what in ((config, "config"), (manifest, "manifest")):
+        if not path.is_file():
+            typer.echo(f"No such {what}: {path}", err=True)
+            raise typer.Exit(code=1)
+    if not crops_dir.is_dir():
+        typer.echo(f"No such crops folder: {crops_dir}", err=True)
+        raise typer.Exit(code=1)
+    try:
+        cfg = config_mod.load_config(config)
+    except (ValueError, OmegaConfBaseException) as exc:
+        typer.echo(f"{config}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if cfg.aug is None:
+        typer.echo(f"{config} has no aug: section; there is no augmentation to show.", err=True)
+        raise typer.Exit(code=1)
+
+    # Only the model's preprocessing constants are needed; timm sets them without a download.
+    _, data_cfg = build_model(cfg.model, pretrained=False)
+    try:
+        paths = aug_gallery_mod.make_aug_gallery(
+            cfg, data_cfg, manifest, crops_dir, out, n=n, seed=seed, stem=config.stem
+        )
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    for path in paths:
+        typer.echo(f"wrote {path}")
 
 
 @app.command()

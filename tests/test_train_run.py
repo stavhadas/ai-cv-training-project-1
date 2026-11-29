@@ -16,7 +16,7 @@ from pcbi.data import datasets as datasets_mod
 from pcbi.data.datasets import CLASS_ORDER
 from pcbi.eval.predictions import load_predictions
 from pcbi.train import run as run_mod
-from pcbi.train.config import ImbalanceConfig, TrainConfig
+from pcbi.train.config import AugConfig, ImbalanceConfig, TrainConfig
 
 TINY_MODEL = "resnet18"  # built with pretrained=False: random weights, no download
 
@@ -123,3 +123,10 @@ def test_make_dataloader_uses_the_given_sampler(crops):
     dataset = datasets_mod.CropDataset(*crops, split="train")
     sampler = SequentialSampler(dataset)
     assert datasets_mod.make_dataloader(dataset, sampler=sampler).sampler is sampler
+
+
+def test_mixup_drops_the_partial_last_batch(crops, tmp_path, capsys):
+    # 12 train crops at batch 5: two full batches, the partial batch of 2 dropped.
+    cfg = tiny_config(epochs=1, batch_size=5, aug=AugConfig(mixup_alpha=0.2))
+    assert (train(crops, tmp_path, cfg=cfg) / "val_preds.npz").is_file()  # val still sees all
+    assert "2 optimizer steps/epoch" in capsys.readouterr().out
