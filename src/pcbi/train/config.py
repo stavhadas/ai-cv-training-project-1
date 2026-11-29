@@ -89,6 +89,9 @@ class AugConfig:
     """
 
     rand_augment: str | None = None  # a timm RandAugment string, e.g. "rand-m7-mstd0.5-inc1"
+    # RandAugment's op list; null = timm's default for the string. Once given, timm ignores the
+    # string's `inc` flag, so with inc1 list the `*Increasing` names (ColorIncreasing, ...).
+    rand_ops: list[str] | None = None
     scale: list[float] = field(default_factory=lambda: [1.0, 1.0])  # crop area; [1, 1] = no crop
     ratio: list[float] = field(default_factory=lambda: [1.0, 1.0])  # crops are square: keep them
     hflip: float = 0.0  # flip probabilities
@@ -120,6 +123,24 @@ class AugConfig:
             raise ValueError(
                 f"aug.rand_augment must be a timm RandAugment string starting with 'rand-', "
                 f"got {self.rand_augment!r}."
+            )
+        if self.rand_ops is not None:
+            self._check_rand_ops(list(self.rand_ops))
+
+    def _check_rand_ops(self, ops: list[str]) -> None:
+        from timm.data.auto_augment import _RAND_INCREASING_TRANSFORMS, _RAND_TRANSFORMS
+
+        if self.rand_augment is None:
+            raise ValueError("aug.rand_ops needs aug.rand_augment: an op list without RandAugment.")
+        if not ops:
+            raise ValueError("aug.rand_ops must not be empty; use null for timm's default list.")
+        if len(set(ops)) != len(ops):
+            raise ValueError(f"aug.rand_ops repeats an op: {ops}.")
+        valid = list(dict.fromkeys([*_RAND_TRANSFORMS, *_RAND_INCREASING_TRANSFORMS]))
+        unknown = [op for op in ops if op not in valid]
+        if unknown:
+            raise ValueError(
+                f"aug.rand_ops: unknown RandAugment op(s) {unknown}; valid: {', '.join(valid)}."
             )
 
     @property

@@ -193,3 +193,27 @@ def test_a_bare_aug_section_switches_nothing_on(tmp_path):
     assert aug is not None
     assert (aug.hflip, aug.vflip, aug.scale, aug.rand_augment) == (0.0, 0.0, [1.0, 1.0], None)
     assert (aug.mixup_alpha, aug.cutmix_alpha, aug.label_smoothing, aug.mixes) == (0, 0, 0, False)
+
+
+def test_the_recipe_restricts_randaugment_to_eleven_ops():
+    ops = load_config(RECIPE_CONFIG).aug.rand_ops
+    assert len(ops) == 11 and "Invert" not in ops and "ColorIncreasing" in ops
+
+
+@pytest.mark.parametrize(
+    "ops, match",
+    [
+        ("[Sepia]", "unknown RandAugment op"),
+        ("[]", "must not be empty"),
+        ("[Rotate, Rotate]", "repeats"),
+    ],
+)
+def test_bad_rand_ops_fail_at_load(tmp_path, ops, match):
+    text = f"aug:\n  rand_augment: rand-m7-mstd0.5-inc1\n  rand_ops: {ops}\n"
+    with pytest.raises(ValueError, match=match):
+        load_config(write_yaml(tmp_path, text))
+
+
+def test_rand_ops_without_rand_augment_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="rand_augment"):
+        load_config(write_yaml(tmp_path, "aug:\n  rand_ops: [Rotate]\n"))

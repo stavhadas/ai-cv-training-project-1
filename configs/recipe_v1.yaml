@@ -24,6 +24,12 @@ train:
 aug:
   # Train side only; val keeps the deterministic eval pipeline and the hard-label loss.
   rand_augment: rand-m7-mstd0.5-inc1  # mild: its colour ops (posterize, solarize) touch solder colour
+  # removed ops create colors that never occur and erase gloss/reflections (aug gallery, Stage 4)
+  # Removed: Invert, Solarize(Increasing), SolarizeAdd, Posterize(Increasing). With an explicit list
+  # timm ignores inc1, so the *Increasing names keep today's +/- behaviour for those four ops.
+  rand_ops: [AutoContrast, Equalize, Rotate, ColorIncreasing, ContrastIncreasing,
+             BrightnessIncreasing, SharpnessIncreasing, ShearX, ShearY, TranslateXRel,
+             TranslateYRel]
   scale: [0.6, 1.0]       # random-resized-crop area; timm's 0.08 would crop the joint away
   ratio: [1.0, 1.0]       # crops are square and a joint's shape is class signal: no aspect jitter
   hflip: 0.5              # solder joints have no canonical orientation

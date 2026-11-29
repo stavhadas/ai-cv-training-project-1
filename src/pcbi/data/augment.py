@@ -15,6 +15,13 @@ aspect ``ratio`` (default 3/4-4/3 would distort a joint's shape, which carries c
 colour jitter (timm adds 0.4 whenever no RandAugment string is given; off here) and random erasing
 (off).
 
+**Restricting RandAugment's ops** (``aug.rand_ops``). `create_transform` has no argument for the
+op list, so when one is given the same pipeline is built by hand from timm's own pieces, in the
+order `transforms_imagenet_train` uses (crop, flips, RandAugment, ToTensor, Normalize) and with the
+hparams it would pass (translate from the image size, fill colour from the model's mean,
+interpolation from ``data_cfg``). Only the RandAugment op list differs. Once a list is given timm
+ignores the string's ``inc`` flag, so an ``inc1`` recipe lists the ``*Increasing`` op names.
+
 **Per-batch** — Mixup / CutMix blend pairs of samples *and their labels*, so they run in the
 training step on whole batches (`train_one_epoch(mixup_fn=...)`), and the targets become soft
 ``(B, num_classes)`` rows. timm's `SoftTargetCrossEntropy` takes such targets but no class weights.
@@ -37,7 +44,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from pcbi.data import transforms as transforms_mod
-from pcbi.train.config import TrainConfig
+from pcbi.train.config import AugConfig, TrainConfig
 
 NUM_CLASSES = 4
 
@@ -52,6 +59,8 @@ def build_train_transform(cfg: TrainConfig, data_cfg: dict[str, Any]) -> Callabl
     """
     if cfg.aug is None:
         return transforms_mod.build_train_transform(data_cfg)
+    if cfg.aug.rand_ops is not None:
+        return _train_transform_with_ops(cfg.aug, data_cfg)
 
     from timm.data import create_transform
 
@@ -70,6 +79,47 @@ def build_train_transform(cfg: TrainConfig, data_cfg: dict[str, Any]) -> Callabl
         mean=tuple(data_cfg["mean"]),
         std=tuple(data_cfg["std"]),
     )
+
+
+def _train_transform_with_ops(aug: AugConfig, data_cfg: dict[str, Any]) -> Callable:
+    """`create_transform`'s train pipeline, built by hand so RandAugment gets ``aug.rand_ops``.
+
+    Mirrors timm 1.0.29 `transforms_imagenet_train` with ``color_jitter=None`` and ``re_prob=0``;
+    `tests/test_augment.py` checks the repr matches `create_transform` for timm's full op list.
+    """
+    from timm.data.auto_augment import rand_augment_transform
+    from timm.data.transforms import (
+        MaybeToTensor,
+        RandomResizedCropAndInterpolation,
+        str_to_pil_interp,
+    )
+    from torchvision import transforms as tv_transforms
+
+    img_size = tuple(data_cfg["input_size"][-2:])
+    interpolation = data_cfg.get("interpolation") or transforms_mod.DEFAULT_INTERPOLATION
+    mean, std = tuple(data_cfg["mean"]), tuple(data_cfg["std"])
+
+    steps: list[Callable] = [
+        RandomResizedCropAndInterpolation(
+            img_size, scale=tuple(aug.scale), ratio=tuple(aug.ratio), interpolation=interpolation
+        )
+    ]
+    if aug.hflip > 0:
+        steps.append(tv_transforms.RandomHorizontalFlip(p=aug.hflip))
+    if aug.vflip > 0:
+        steps.append(tv_transforms.RandomVerticalFlip(p=aug.vflip))
+    aa_params: dict[str, Any] = {
+        "translate_const": int(min(img_size) * 0.45),
+        "img_mean": tuple(min(255, round(255 * x)) for x in mean),  # fill colour for geometry ops
+    }
+    if interpolation != "random":
+        aa_params["interpolation"] = str_to_pil_interp(interpolation)
+    steps.append(rand_augment_transform(aug.rand_augment, aa_params, transforms=list(aug.rand_ops)))
+    steps += [
+        MaybeToTensor(),
+        tv_transforms.Normalize(mean=torch.tensor(mean), std=torch.tensor(std)),
+    ]
+    return tv_transforms.Compose(steps)
 
 
 class WeightedSoftTargetCrossEntropy(nn.Module):

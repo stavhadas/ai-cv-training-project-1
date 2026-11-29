@@ -144,3 +144,75 @@ def test_an_odd_batch_loses_one_sample_instead_of_crashing():
 def test_build_mixup_and_loss_needs_an_aug_section():
     with pytest.raises(ValueError, match="aug"):
         build_mixup_and_loss(TrainConfig())
+
+
+# --- aug.rand_ops: a restricted RandAugment op list ----------------------------------------------
+
+RECIPE_OPS = [
+    "AutoContrast",
+    "Equalize",
+    "Rotate",
+    "ColorIncreasing",
+    "ContrastIncreasing",
+    "BrightnessIncreasing",
+    "SharpnessIncreasing",
+    "ShearX",
+    "ShearY",
+    "TranslateXRel",
+    "TranslateYRel",
+]
+RA = "rand-m7-mstd0.5-inc1"
+
+
+def timm_reference(aug: AugConfig):
+    """What `create_transform` builds for `aug`, called directly (no op list possible)."""
+    from timm.data import create_transform
+
+    return create_transform(
+        input_size=IMAGENET["input_size"],
+        is_training=True,
+        scale=tuple(aug.scale),
+        ratio=tuple(aug.ratio),
+        hflip=aug.hflip,
+        vflip=aug.vflip,
+        color_jitter=None,
+        auto_augment=aug.rand_augment,
+        re_prob=0.0,
+        interpolation=IMAGENET["interpolation"],
+        mean=IMAGENET["mean"],
+        std=IMAGENET["std"],
+    )
+
+
+def test_without_rand_ops_the_transform_is_unchanged():
+    aug = AugConfig(rand_augment=RA, scale=[0.6, 1.0], hflip=0.5, vflip=0.5)
+    built = build_train_transform(TrainConfig(aug=aug), IMAGENET)
+    assert repr(built) == repr(timm_reference(aug))
+
+
+def test_the_hand_built_pipeline_matches_timms_for_its_full_op_list():
+    # Same steps, order, hparams and fill colour: only the op list may ever differ.
+    from timm.data.auto_augment import _RAND_INCREASING_TRANSFORMS
+
+    reference = AugConfig(rand_augment=RA, scale=[0.6, 1.0], hflip=0.5, vflip=0.5)
+    full = AugConfig(
+        rand_augment=RA,
+        scale=[0.6, 1.0],
+        hflip=0.5,
+        vflip=0.5,
+        rand_ops=list(_RAND_INCREASING_TRANSFORMS),
+    )
+    built = build_train_transform(TrainConfig(aug=full), IMAGENET)
+    assert repr(built) == repr(timm_reference(reference))
+
+
+def test_rand_ops_builds_exactly_those_ops():
+    from timm.data.auto_augment import RandAugment
+
+    aug = AugConfig(rand_augment=RA, scale=[0.6, 1.0], hflip=0.5, rand_ops=RECIPE_OPS)
+    built = build_train_transform(TrainConfig(aug=aug), IMAGENET)
+    (rand_augment,) = [t for t in built.transforms if isinstance(t, RandAugment)]
+    names = [op.name for op in rand_augment.ops]
+    assert names == RECIPE_OPS
+    assert not {"Invert", "SolarizeIncreasing", "SolarizeAdd", "PosterizeIncreasing"} & set(names)
+    assert built(crop()).shape == (3, 32, 32)
