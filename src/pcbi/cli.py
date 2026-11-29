@@ -21,6 +21,42 @@ from pcbi.data.datasets import DEFAULT_CROPS_DIR, DEFAULT_MANIFEST
 
 app = typer.Typer(help="PCB solder-joint inspector.", no_args_is_help=True)
 
+# Options that take several space-separated values (`--group a b`). Click options take a fixed
+# number of values, so `run` rewrites these to the repeated form (`--group a --group b`) that a
+# Typer `list[str]` option accepts. Repeating the flag works either way.
+MULTI_VALUE_FLAGS = frozenset({"--group", "--filter", "--runs", "--keys"})
+
+
+def expand_multi_value_flags(argv: list[str]) -> list[str]:
+    """``--group a b --x`` -> ``--group a --group b --x``, for `MULTI_VALUE_FLAGS` only.
+
+    Values run until the next token starting with ``-``. ``--flag=value`` and every other argument
+    pass through unchanged.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        out.append(token)
+        i += 1
+        if token in MULTI_VALUE_FLAGS:
+            first = True
+            while i < len(argv) and not argv[i].startswith("-"):
+                if not first:
+                    out.append(token)
+                out.append(argv[i])
+                first = False
+                i += 1
+    return out
+
+
+def run() -> None:
+    """The `pcbi` entry point: the Typer app, after `expand_multi_value_flags`."""
+    import sys
+
+    sys.argv[1:] = expand_multi_value_flags(sys.argv[1:])
+    app()
+
 
 @app.callback()
 def main() -> None:
@@ -1047,23 +1083,90 @@ def sweep(
 
 @app.command()
 def summarize(
-    group: str = typer.Option("s3_imbalance", "--group", help="W&B group to summarize."),
+    group: list[str] = typer.Option(
+        ["s3_imbalance"],
+        "--group",
+        help="W&B group(s) to summarize: --group s3_imbalance s4_recipe",
+    ),
+    filter_: list[str] = typer.Option(
+        [],
+        "--filter",
+        help="Keep only runs whose logged config has key=value, e.g. "
+        "imbalance.mode=class_weighted_loss. Several filters must all match.",
+    ),
+    baseline: str = typer.Option(
+        "full", help="Row the Δ column is measured against: its short name or full label."
+    ),
+    delta_metric: str = typer.Option(
+        "macro_recall",
+        help="Metric for the Δ column: macro_recall, normal_recall, auroc or far_at_miss.",
+    ),
     project: str = typer.Option(smoke_mod.DEFAULT_PROJECT, help="W&B project the runs are in."),
     entity: str | None = typer.Option(None, help="W&B entity. Defaults to your default entity."),
     out: Path = typer.Option(Path("runs"), help="Where predictions are downloaded and cached."),
 ) -> None:
-    """Compare a sweep's options: mean ± std over seeds of the product metrics, as markdown."""
+    """Compare sweeps' options: mean ± std over seeds of the product metrics, and Δ vs baseline."""
     from pcbi.eval import summarize as summarize_mod
 
+    if delta_metric not in summarize_mod.METRICS:
+        typer.echo(f"--delta-metric must be one of {', '.join(summarize_mod.METRICS)}.", err=True)
+        raise typer.Exit(code=2)
     try:
-        result = summarize_mod.summarize_group(group, project, entity, out)
+        filters = summarize_mod.parse_filters(filter_)
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    try:
+        result = summarize_mod.summarize_groups(
+            group, project, entity, out, filters, baseline, delta_metric
+        )
     except ValueError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
-    typer.echo(f"{result.runs} run(s) in group {group}\n")
+    for name, count in result.per_group.items():
+        typer.echo(f"{count} run(s) in group {name}")
+    if result.filtered_out:
+        typer.echo(f"{result.filtered_out} finished run(s) filtered out")
+    typer.echo("")
     typer.echo(result.table)
+    for note in result.notes:
+        typer.echo(f"\nnote: {note}")
     for line in result.skipped:
         typer.echo(f"\nskipped {line}", err=True)
+
+
+@app.command("compare-curves")
+def compare_curves(
+    runs: list[str] = typer.Option(..., "--runs", help="W&B run ids to overlay: --runs a1b2 c3d4"),
+    keys: list[str] = typer.Option(
+        ["val/loss", "val_ema/loss", "train/loss"],
+        "--keys",
+        help="Per-epoch keys to plot, one panel each: --keys val/loss val_ema/loss train/loss",
+    ),
+    out: Path | None = typer.Option(
+        None, help="Where to write the plot. Defaults to reports/curves/<id>_<id>.png."
+    ),
+    project: str = typer.Option(smoke_mod.DEFAULT_PROJECT, help="W&B project the runs are in."),
+    entity: str | None = typer.Option(None, help="W&B entity. Defaults to your default entity."),
+) -> None:
+    """Overlay logged per-epoch curves from several runs, one panel per key."""
+    from pcbi.eval import curves as curves_mod
+
+    if len(runs) < 2:
+        typer.echo("--runs needs at least two run ids to compare.", err=True)
+        raise typer.Exit(code=2)
+    out = out or curves_mod.default_out(runs)
+    try:
+        curves = curves_mod.fetch_curves(runs, keys, project, entity)
+        path = curves_mod.plot_curves(curves, keys, out)
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    for curve in curves:
+        typer.echo(f"{curve.label}")
+        if curve.missing:
+            typer.echo(f"  not logged: {', '.join(curve.missing)}")
+    typer.echo(f"wrote {path}")
 
 
 @app.command()

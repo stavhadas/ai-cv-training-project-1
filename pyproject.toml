@@ -21,7 +21,8 @@ dependencies = [
 ]
 
 [project.scripts]
-pcbi = "pcbi.cli:app"        # typing `pcbi` runs the Typer app defined in src/pcbi/cli.py
+pcbi = "pcbi.cli:run"        # typing `pcbi` runs the Typer app in src/pcbi/cli.py (via `run`,
+                             # which lets --group/--filter/--runs/--keys take several values)
 
 [dependency-groups]
 # `kaggle` is dev-only: it uploads the crops (`pcbi publish-crops`) and nothing at runtime needs
