@@ -217,3 +217,14 @@ def test_bad_rand_ops_fail_at_load(tmp_path, ops, match):
 def test_rand_ops_without_rand_augment_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="rand_augment"):
         load_config(write_yaml(tmp_path, "aug:\n  rand_ops: [Rotate]\n"))
+
+
+def test_the_recipe_turns_ema_on():
+    assert load_config(RECIPE_CONFIG).train.ema_decay == 0.98
+    assert load_config(SHIPPED_CONFIG).train.ema_decay is None
+
+
+@pytest.mark.parametrize("decay", ["1.0", "-0.1"])
+def test_an_out_of_range_ema_decay_is_rejected(tmp_path, decay):
+    with pytest.raises(ValueError, match="ema_decay"):
+        load_config(write_yaml(tmp_path, f"train:\n  ema_decay: {decay}\n"))

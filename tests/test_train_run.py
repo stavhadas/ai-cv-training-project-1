@@ -16,7 +16,7 @@ from pcbi.data import datasets as datasets_mod
 from pcbi.data.datasets import CLASS_ORDER
 from pcbi.eval.predictions import load_predictions
 from pcbi.train import run as run_mod
-from pcbi.train.config import AugConfig, ImbalanceConfig, TrainConfig
+from pcbi.train.config import AugConfig, ImbalanceConfig, TrainConfig, TrainLoopConfig
 
 TINY_MODEL = "resnet18"  # built with pretrained=False: random weights, no download
 
@@ -130,3 +130,24 @@ def test_mixup_drops_the_partial_last_batch(crops, tmp_path, capsys):
     cfg = tiny_config(epochs=1, batch_size=5, aug=AugConfig(mixup_alpha=0.2))
     assert (train(crops, tmp_path, cfg=cfg) / "val_preds.npz").is_file()  # val still sees all
     assert "2 optimizer steps/epoch" in capsys.readouterr().out
+
+
+def test_ema_off_changes_nothing(crops, tmp_path):
+    """decay 0 makes the EMA an exact copy after every step, so its predictions must equal an
+    EMA-off run's: the EMA plumbing perturbs neither training nor any random stream."""
+    off = train(crops, tmp_path / "off", cfg=tiny_config(epochs=2))
+    copy = train(
+        crops, tmp_path / "copy", cfg=tiny_config(epochs=2, train=TrainLoopConfig(ema_decay=0.0))
+    )
+    a = load_predictions(off / "val_preds.npz")
+    b = load_predictions(copy / "val_preds.npz")
+    torch.testing.assert_close(torch.from_numpy(a.logits), torch.from_numpy(b.logits))
+    assert "preds_from: model" in (off / "config.yaml").read_text(encoding="utf-8")
+
+
+def test_with_ema_the_predictions_come_from_the_ema(crops, tmp_path, capsys):
+    cfg = tiny_config(epochs=2, train=TrainLoopConfig(ema_decay=0.98))
+    run_dir = train(crops, tmp_path, cfg=cfg)
+    assert (run_dir / "val_preds.npz").is_file()
+    assert "preds_from: ema" in (run_dir / "config.yaml").read_text(encoding="utf-8")
+    assert "ema acc" in capsys.readouterr().out

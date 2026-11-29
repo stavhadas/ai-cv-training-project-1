@@ -43,6 +43,7 @@ from pcbi.data.transforms import build_eval_transform
 from pcbi.eval.artifacts import ARTIFACT_TYPE, PREDS_FILE, artifact_name
 from pcbi.eval.predictions import save_predictions
 from pcbi.train.config import TrainConfig
+from pcbi.train.ema import EmaUpdater, build_ema
 from pcbi.train.imbalance import build_criterion, build_sampler, class_counts_from_manifest
 from pcbi.train.loop import train_one_epoch, validate
 from pcbi.train.models import build_model
@@ -231,12 +232,16 @@ def run_training(
         print("train.amp is on but there is no CUDA device; training in full precision.")
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
     lr_groups = logged_groups(optimizer)
+    # After the model is on its device and final: the EMA is a deep copy of it from here on.
+    ema = build_ema(model, cfg)
+    ema_updater = EmaUpdater(ema, model) if ema is not None else None
 
     run_config = {
         **dataclasses.asdict(cfg),
         "momentum": SGD_MOMENTUM if cfg.optim is None and cfg.optimizer == "sgd" else None,
         "amp_active": amp,
         "drop_last": drop_last,
+        "preds_from": "ema" if ema is not None else "model",
         "steps_per_epoch": spe,
         "warmup_steps": warmup_steps,
         "total_steps": total_steps,
@@ -273,6 +278,7 @@ def run_training(
         run.define_metric("lr/*", step_metric="opt_step")
         run.define_metric("train/*", step_metric="epoch")
         run.define_metric("val/*", step_metric="epoch")
+        run.define_metric("val_ema/*", step_metric="epoch")
 
         print(
             f"device {device.type} | train {len(train_loader.dataset)} | "
@@ -315,31 +321,44 @@ def run_training(
                 accum_steps=accum_steps,
                 drop_last=drop_last,
                 mixup_fn=mixup_fn,
+                on_optimizer_step=ema_updater,
             )
+            if ema_updater is not None:
+                ema_updater.end_epoch(train.optimizer_steps)
             imgs_per_sec = train.samples_seen / train.seconds if train.seconds > 0 else 0.0
 
             val = validate(model, eval_loader, criterion, device)
             val_acc = accuracy(val.logits, val.labels)
+            metrics = {
+                "epoch": epoch,
+                "train/loss": train.mean_loss,
+                "train/imgs_per_sec": imgs_per_sec,
+                "val/loss": val.mean_loss,
+                "val/acc": val_acc,
+            }
+            ema_text = ""
+            if ema is not None:
+                val_ema = validate(ema.module, eval_loader, criterion, device)
+                val_ema_acc = accuracy(val_ema.logits, val_ema.labels)
+                metrics |= {"val_ema/loss": val_ema.mean_loss, "val_ema/acc": val_ema_acc}
+                ema_text = f"ema loss {val_ema.mean_loss:.4f}  ema acc {val_ema_acc:.3f}  "
             print(
                 f"epoch {epoch:>3}/{cfg.epochs}  train loss {train.mean_loss:.4f}  "
                 f"{eval_name} loss {val.mean_loss:.4f}  {eval_name} acc {val_acc:.3f}  "
-                f"({train.seconds:.1f}s, {imgs_per_sec:.0f} img/s)"
+                f"{ema_text}({train.seconds:.1f}s, {imgs_per_sec:.0f} img/s)"
             )
-            run.log(
-                {
-                    "epoch": epoch,
-                    "train/loss": train.mean_loss,
-                    "train/imgs_per_sec": imgs_per_sec,
-                    "val/loss": val.mean_loss,
-                    "val/acc": val_acc,
-                }
-            )
+            run.log(metrics)
 
             if max_steps is not None and steps_done >= max_steps:
                 print(f"--max-steps {max_steps} reached; stopping after epoch {epoch}.")
                 break
 
-        plot_path = report(val.logits, val.labels, run_dir, eval_name)
+        # With EMA on, the EMA weights are the run's result: report and predictions both come from
+        # them, so every file the run leaves describes the same weights.
+        final = val_ema if ema is not None else val
+        if ema is not None:
+            eval_name = f"{eval_name}, EMA"
+        plot_path = report(final.logits, final.labels, run_dir, eval_name)
         run.log({"val/confusion_matrix": wandb.Image(str(plot_path))})
 
         # Validation only. The test split is never evaluated here, so it cannot leak into choices
@@ -347,7 +366,7 @@ def run_training(
         # nothing to save under that name.
         if overfit_batch is None:
             preds_path = run_dir / PREDS_FILE
-            save_predictions(val, preds_path)
+            save_predictions(final, preds_path)
             print(f"wrote {preds_path}")
             if use_wandb:
                 artifact = wandb.Artifact(artifact_name(run.id), type=ARTIFACT_TYPE)

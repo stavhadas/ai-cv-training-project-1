@@ -71,14 +71,17 @@ class OptimConfig:
 
 @dataclass
 class TrainLoopConfig:
-    """How `train_one_epoch` runs: fp16 autocast, and micro-batches per optimizer step."""
+    """How `train_one_epoch` runs: fp16 autocast, micro-batches per step, and the weight EMA."""
 
     amp: bool = False
     accum_steps: int = 1
+    ema_decay: float | None = None  # EMA of the weights (`pcbi.train.ema`); null = off
 
     def __post_init__(self) -> None:
         if self.accum_steps < 1:
             raise ValueError(f"train.accum_steps must be at least 1, got {self.accum_steps}.")
+        if self.ema_decay is not None and not 0.0 <= self.ema_decay < 1.0:
+            raise ValueError(f"train.ema_decay must be in [0, 1) or null, got {self.ema_decay}.")
 
 
 @dataclass

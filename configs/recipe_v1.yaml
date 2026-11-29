@@ -1,13 +1,27 @@
-# Stage 4: the fine-tuning recipe. The `optim:` section switches training to AdamW with layer-wise
-# LR decay and a warmup + cosine schedule; top-level `optimizer`, `lr` and `epochs` are not allowed
-# next to it (see `pcbi.train.config`). Plot the schedule with
-#   pcbi lr-plot --config configs/recipe_v1.yaml
+# Stage 4: the fine-tuning recipe (recipe_v1).
+#
+#   optimizer     AdamW, lr 5e-4, weight decay 0.05, layer decay 0.75
+#   schedule      40 epochs, 3 warmup epochs, min ratio 0.01
+#   batch         32, AMP on, accumulation 1
+#   augmentation  rand-m7-mstd0.5-inc1 with an explicit op list (aug.rand_ops): the inc1 list
+#                 without Invert, Solarize, SolarizeAdd and Posterize; scale 0.6-1.0, ratio 1:1,
+#                 horizontal and vertical flip at 0.5
+#   mixing        Mixup only: alpha 0.2 on every batch (mix prob 1.0); CutMix off (cutmix alpha 0)
+#   label smooth  0.1
+#   EMA decay     0.98 (val on both model and EMA; preds from EMA)
+#   imbalance     class_weighted_loss (Stage 3), through the weighted soft-target CE
+#
+# The `optim:` section switches training to AdamW with layer-wise LR decay and a warmup + cosine
+# schedule; top-level `optimizer`, `lr` and `epochs` are not allowed next to it (see
+# `pcbi.train.config`). Plot the schedule with `pcbi lr-plot --config configs/recipe_v1.yaml`,
+# and the augmentation with `pcbi aug-gallery --config configs/recipe_v1.yaml`.
 model: resnet50.a1_in1k   # full pretrained tag, so every rerun starts from identical weights
 batch_size: 32            # micro-batch; the effective batch is batch_size * train.accum_steps
 num_workers: 2
 seed: 0
 imbalance:
-  # Stage 3's best option on macro recall (notes/s3.md).
+  # Stage 3's best option on macro recall (notes/s3.md). Under Mixup the class weights go through
+  # the weighted soft-target CE (`pcbi.data.augment.WeightedSoftTargetCrossEntropy`).
   mode: class_weighted_loss
   weight_scheme: inverse_freq
   beta: 0.999
@@ -21,9 +35,10 @@ optim:
 train:
   amp: true               # fp16 autocast + GradScaler; ignored (with a warning) without CUDA
   accum_steps: 1
+  ema_decay: 0.98         # weight EMA; averages ~the last 50 optimizer steps (~7 epochs)
 aug:
   # Train side only; val keeps the deterministic eval pipeline and the hard-label loss.
-  rand_augment: rand-m7-mstd0.5-inc1  # mild: its colour ops (posterize, solarize) touch solder colour
+  rand_augment: rand-m7-mstd0.5-inc1
   # removed ops create colors that never occur and erase gloss/reflections (aug gallery, Stage 4)
   # Removed: Invert, Solarize(Increasing), SolarizeAdd, Posterize(Increasing). With an explicit list
   # timm ignores inc1, so the *Increasing names keep today's +/- behaviour for those four ops.
@@ -36,6 +51,6 @@ aug:
   vflip: 0.5
   mixup_alpha: 0.2
   cutmix_alpha: 0.0       # off: a pasted patch in a tight crop can cover or import the defect
-  mix_prob: 1.0
-  switch_prob: 0.5
+  mix_prob: 1.0           # every batch is mixed
+  switch_prob: 0.5        # only matters when both Mixup and CutMix are on
   label_smoothing: 0.1    # applied inside Mixup's soft targets
