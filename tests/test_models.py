@@ -124,7 +124,7 @@ def test_a_config_without_optim_keeps_the_stage_2_defaults():
 def test_the_recipe_config_loads_and_its_epochs_drive_the_run():
     cfg = load_config(RECIPE_CONFIG)
     assert cfg.optim is not None
-    assert (cfg.optim.lr, cfg.optim.layer_decay, cfg.optim.warmup_epochs) == (5e-4, 0.75, 3)
+    assert (cfg.optim.lr, cfg.optim.layer_decay, cfg.optim.warmup_epochs) == (5e-4, None, 3)
     assert cfg.epochs == cfg.optim.epochs == 40
     assert cfg.train.amp is True
 

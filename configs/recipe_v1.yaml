@@ -1,6 +1,6 @@
 # Stage 4: the fine-tuning recipe (recipe_v1).
 #
-#   optimizer     AdamW, lr 5e-4, weight decay 0.05, layer decay 0.75
+#   optimizer     AdamW, lr 5e-4, weight decay 0.05, no layer decay (was 0.75; see below)
 #   schedule      40 epochs, 3 warmup epochs, min ratio 0.01
 #   batch         32, AMP on, accumulation 1
 #   augmentation  rand-m7-mstd0.5-inc1 with an explicit op list (aug.rand_ops): the inc1 list
@@ -26,9 +26,13 @@ imbalance:
   weight_scheme: inverse_freq
   beta: 0.999
 optim:
-  lr: 5.0e-4              # peak LR, reached at the end of warmup; the head's LR under LLRD
+  lr: 5.0e-4              # peak LR, reached at the end of warmup; the same for every layer
   weight_decay: 0.05      # norms and biases are excluded (timm default)
-  layer_decay: 0.75       # each layer further from the head gets 0.75x the LR of the next one
+  # LLRD off. The s4_recipe ablation (notes/s4.md, 3 seeds) ran 0.75 against none. Without it:
+  # macro recall 0.684 -> 0.747, AUROC 0.929 -> 0.958, FAR @ miss <= 0.10 0.359 -> 0.103.
+  # timm splits resnet50 into 18 layer groups, so 0.75 left the stem at 0.75^17 ~ 0.0075x the
+  # LR, nearly frozen, while solder-joint crops are far from ImageNet.
+  layer_decay: null
   warmup_epochs: 3
   epochs: 40
   min_lr_ratio: 0.01      # the cosine ends at 1% of the peak
