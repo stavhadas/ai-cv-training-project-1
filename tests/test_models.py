@@ -228,3 +228,48 @@ def test_the_recipe_turns_ema_on():
 def test_an_out_of_range_ema_decay_is_rejected(tmp_path, decay):
     with pytest.raises(ValueError, match="ema_decay"):
         load_config(write_yaml(tmp_path, f"train:\n  ema_decay: {decay}\n"))
+
+
+# --- Stage 5: inherit:, input_size, train.probe -------------------------------------------------
+
+
+def test_inherit_merges_the_child_on_top_of_its_base(tmp_path):
+    base = write_yaml(tmp_path, "batch_size: 16\nseed: 3\n")
+    child = tmp_path / "sub" / "child.yaml"
+    child.parent.mkdir()
+    child.write_text(f"inherit: ../{base.name}\nseed: 7\n", encoding="utf-8")
+    cfg = load_config(child)
+    assert (cfg.batch_size, cfg.seed) == (16, 7)
+
+
+def test_inherit_cycle_and_missing_base_raise(tmp_path):
+    a, b = tmp_path / "a.yaml", tmp_path / "b.yaml"
+    a.write_text("inherit: b.yaml\n", encoding="utf-8")
+    b.write_text("inherit: a.yaml\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="cycle"):
+        load_config(a)
+    missing = tmp_path / "m.yaml"
+    missing.write_text("inherit: nowhere.yaml\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no such file"):
+        load_config(missing)
+
+
+def test_inherit_still_rejects_unknown_keys_and_legacy_clashes(tmp_path):
+    base = tmp_path / "base.yaml"
+    base.write_text("optim:\n  lr: 0.001\n", encoding="utf-8")
+    child = tmp_path / "child.yaml"
+    child.write_text("inherit: base.yaml\nlearning_rate: 0.1\n", encoding="utf-8")
+    with pytest.raises(ConfigKeyError):
+        load_config(child)
+    child.write_text("inherit: base.yaml\nlr: 0.1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot be set together with optim"):
+        load_config(child)
+
+
+def test_probe_needs_an_optim_section_and_input_size_must_be_positive(tmp_path):
+    with pytest.raises(ValueError, match="train.probe needs an optim"):
+        load_config(write_yaml(tmp_path, "train:\n  probe: true\n"))
+    assert load_config(RECIPE_CONFIG, ["train.probe=true"]).train.probe is True
+    assert load_config(RECIPE_CONFIG).input_size is None
+    with pytest.raises(ValueError, match="input_size"):
+        load_config(RECIPE_CONFIG, ["input_size=0"])

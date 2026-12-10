@@ -1,0 +1,5 @@
+# Stage 5 benchmark: the frozen recipe_v1, with only the backbone (and a fixed 224 input) set.
+# `pcbi bench` adds train.probe=true for the linear-probe runs.
+inherit: ../recipe_v1.yaml
+model: swin_tiny_patch4_window7_224.ms_in1k
+input_size: 224   # every backbone at 224 (MobileViT was pretrained at 256): shared crops and latency budget

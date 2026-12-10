@@ -17,6 +17,12 @@ config may not set both: top-level ``lr``, ``epochs`` or ``optimizer`` next to `
 rejected, so there is never a question of which one won. The ``train:`` section (AMP, gradient
 accumulation) applies to either path; its defaults are the Stage 2 loop.
 
+**Stage 5: ``inherit:``, ``input_size`` and ``train.probe``.** A YAML may start with
+``inherit: <path>`` (relative to that YAML): the named file is loaded first and this one is merged
+on top, so ``configs/bench/*.yaml`` restate only what differs from ``configs/recipe_v1.yaml``.
+``input_size`` fixes the square input size (``null``: the backbone's pretrained size).
+``train.probe`` trains only the classifier head (a linear probe, `pcbi.train.probe`).
+
 `ImbalanceConfig` is exactly the ``imbalance:`` section `pcbi.train.imbalance` expects, so a caller
 passes ``dataclasses.asdict(cfg.imbalance)`` straight to `build_criterion` / `build_sampler`.
 """
@@ -76,6 +82,7 @@ class TrainLoopConfig:
     amp: bool = False
     accum_steps: int = 1
     ema_decay: float | None = None  # EMA of the weights (`pcbi.train.ema`); null = off
+    probe: bool = False  # linear probe: only the classifier head trains (`pcbi.train.probe`)
 
     def __post_init__(self) -> None:
         if self.accum_steps < 1:
@@ -169,6 +176,7 @@ class TrainConfig:
     optim: OptimConfig | None = None  # None: the Stage 2 optimizer at a constant LR
     train: TrainLoopConfig = field(default_factory=TrainLoopConfig)
     aug: AugConfig | None = None  # None: the train split goes through the eval pipeline
+    input_size: int | None = None  # square input size; None: the backbone's pretrained size
 
     def __post_init__(self) -> None:
         # Runs when OmegaConf turns the merged config back into this dataclass (`to_object`), so
@@ -186,6 +194,14 @@ class TrainConfig:
             raise ValueError(f"batch_size must be at least 1, got {self.batch_size}.")
         if self.num_workers < 0:
             raise ValueError(f"num_workers must be non-negative, got {self.num_workers}.")
+        if self.input_size is not None and self.input_size < 1:
+            raise ValueError(f"input_size must be positive or null, got {self.input_size}.")
+        if (
+            isinstance(self.train, TrainLoopConfig)
+            and self.train.probe
+            and self.optim is None
+        ):
+            raise ValueError("train.probe needs an optim: section (the probe trains with AdamW).")
         if not 0 <= self.seed < 2**32:  # NumPy's seed range
             raise ValueError(f"seed must be in [0, 2**32), got {self.seed}.")
         if isinstance(self.imbalance, ImbalanceConfig):
@@ -202,11 +218,34 @@ class TrainConfig:
                 raise ValueError(f"imbalance.beta must be in [0, 1), got {self.imbalance.beta}.")
 
 
+INHERIT_KEY = "inherit"
+
+
+def load_yaml_with_inherit(path: str | Path, _seen: tuple[Path, ...] = ()):
+    """The YAML at `path`, merged on top of the file its ``inherit:`` names (recursively).
+
+    The ``inherit`` path is relative to the YAML that contains it. A cycle raises ``ValueError``.
+    """
+    path = Path(path).resolve()
+    if path in _seen:
+        chain = " -> ".join(str(p) for p in (*_seen, path))
+        raise ValueError(f"inherit: cycle in config files: {chain}")
+    loaded = OmegaConf.load(path)
+    base_ref = loaded.pop(INHERIT_KEY, None)
+    if base_ref is None:
+        return loaded
+    base_path = (path.parent / str(base_ref)).resolve()
+    if not base_path.is_file():
+        raise ValueError(f"{path}: inherit: {base_ref} -> no such file {base_path}.")
+    return OmegaConf.merge(load_yaml_with_inherit(base_path, (*_seen, path)), loaded)
+
+
 def load_config(path: str | Path, overrides: Sequence[str] = ()) -> TrainConfig:
     """Load a YAML experiment config, rejecting unknown keys and invalid values.
 
     `overrides` are dotted ``key=value`` strings applied on top of the YAML, e.g.
     ``imbalance.mode=none``. They go through the same schema, so a mistyped key fails the same way.
+    A YAML's ``inherit: <path>`` loads that file first and merges this one on top.
 
     Raises:
         omegaconf.errors.ConfigKeyError: the YAML has a key the schema doesn't declare.
@@ -215,7 +254,7 @@ def load_config(path: str | Path, overrides: Sequence[str] = ()) -> TrainConfig:
             or ``optim:`` is combined with a top-level ``lr`` / ``epochs`` / ``optimizer``.
     """
     schema = OmegaConf.structured(TrainConfig)
-    loaded = OmegaConf.load(path)
+    loaded = load_yaml_with_inherit(path)
     dotlist = OmegaConf.from_dotlist(list(overrides))
     named = set(loaded.keys()) | set(dotlist.keys())
     if "optim" in named:

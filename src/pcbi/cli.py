@@ -24,7 +24,9 @@ app = typer.Typer(help="PCB solder-joint inspector.", no_args_is_help=True)
 # Options that take several space-separated values (`--group a b`). Click options take a fixed
 # number of values, so `run` rewrites these to the repeated form (`--group a --group b`) that a
 # Typer `list[str]` option accepts. Repeating the flag works either way.
-MULTI_VALUE_FLAGS = frozenset({"--group", "--filter", "--runs", "--keys"})
+MULTI_VALUE_FLAGS = frozenset(
+    {"--group", "--filter", "--runs", "--keys", "--configs", "--modes", "--seeds"}
+)
 
 
 def expand_multi_value_flags(argv: list[str]) -> list[str]:
@@ -1078,6 +1080,88 @@ def sweep(
     if failed:
         for label in failed:
             typer.echo(f"  failed: {label}", err=True)
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def bench(
+    configs: list[str] = typer.Option(
+        ..., "--configs", help="Backbone configs: --configs configs/bench/*.yaml (globs expanded)."
+    ),
+    modes: list[str] = typer.Option(["ft,probe"], "--modes", help="ft, probe, or ft,probe."),
+    seeds: list[str] = typer.Option(..., "--seeds", help="Seeds: --seeds 0 1 2 or 0,1,2."),
+    group: str = typer.Option("s5_bench", "--group", help="W&B group for every run."),
+    no_wandb: bool = typer.Option(
+        False, "--no-wandb", help="Disable W&B (no resume check, no artifacts)."
+    ),
+    max_steps: int | None = typer.Option(
+        None, "--max-steps", help="Cap every run at N optimizer steps (a plumbing check)."
+    ),
+    project: str = typer.Option(
+        smoke_mod.DEFAULT_PROJECT, help="W&B project, for the resume check."
+    ),
+    entity: str | None = typer.Option(None, help="W&B entity. Defaults to your default entity."),
+    manifest: Path = typer.Option(DEFAULT_MANIFEST, help="manifest.csv from `pcbi make-crops`."),
+    crops_dir: Path = typer.Option(DEFAULT_CROPS_DIR, help="Folder holding the crop PNGs."),
+    out_dir: Path = typer.Option(Path("outputs"), help="Parent folder for the run folders."),
+) -> None:
+    """Run every (backbone config, mode, seed), skipping combinations already finished in W&B."""
+    from omegaconf.errors import OmegaConfBaseException
+
+    from pcbi.train import bench as bench_mod
+    from pcbi.train import config as config_mod
+    from pcbi.train import run as run_mod
+    from pcbi.train import sweep as sweep_mod
+
+    if max_steps is not None and max_steps < 1:
+        typer.echo("--max-steps must be at least 1.", err=True)
+        raise typer.Exit(code=2)
+    if not manifest.is_file():
+        typer.echo(f"No such manifest: {manifest}", err=True)
+        raise typer.Exit(code=1)
+    if not crops_dir.is_dir():
+        typer.echo(f"No such crops folder: {crops_dir}", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        config_paths = bench_mod.expand_config_paths(configs)
+        jobs = bench_mod.expand_jobs(
+            config_paths, bench_mod.parse_modes(modes), sweep_mod.parse_seeds(seeds)
+        )
+        # Every config is built and validated before the first run starts.
+        loaded = {job: config_mod.load_config(job.config, job.overrides) for job in jobs}
+    except (ValueError, OmegaConfBaseException) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+
+    finished: set[tuple[str, int]] = set()
+    if not no_wandb:
+        try:
+            finished = bench_mod.finished_jobs(group, project, entity)
+        except Exception as exc:  # noqa: BLE001 - offline or no key: run everything
+            typer.echo(f"note: could not read finished runs from W&B ({exc}); running all jobs.")
+    todo = sum((job.label, job.seed) not in finished for job in jobs)
+    typer.echo(f"{len(jobs)} job(s) in group {group}: {len(jobs) - todo} finished, {todo} to run")
+
+    result = bench_mod.run_bench(
+        jobs,
+        loaded,
+        finished,
+        run_mod.run_training,
+        manifest=manifest,
+        crops_dir=crops_dir,
+        out_dir=out_dir,
+        group=group,
+        use_wandb=not no_wandb,
+        max_steps=max_steps,
+        echo=typer.echo,
+    )
+    typer.echo(
+        f"\n{len(result.ran)} ran, {len(result.skipped)} skipped, {len(result.failed)} failed."
+    )
+    if result.failed:
+        for job, reason in result.failed:
+            typer.echo(f"  failed: {job.label} seed {job.seed}: {reason}", err=True)
         raise typer.Exit(code=1)
 
 

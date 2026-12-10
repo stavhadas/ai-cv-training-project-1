@@ -140,6 +140,9 @@ def _std(values: list[float]) -> float:
 
 
 def option_of(config: dict) -> str:
+    """The row a run belongs to: its ``run_label`` (`pcbi bench`), else its ``sweep`` option."""
+    if config.get("run_label"):
+        return str(config["run_label"])
     sweep = config.get("sweep") or {}
     if not sweep:
         return NO_OPTION

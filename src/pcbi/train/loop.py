@@ -48,6 +48,9 @@ OnStep = Callable[[int, float], None]
 # the LR) have been updated and before the gradients are cleared: the hook for an EMA of the
 # weights (Stage 4 Step 4).
 OnOptimizerStep = Callable[[int], None]
+# Called with the model right after `model.train()`; the linear probe uses it to put the frozen
+# backbone back in eval mode (`pcbi.train.probe.set_probe_mode`).
+OnTrainMode = Callable[[nn.Module], None]
 
 # Mixes a batch and its labels (Mixup/CutMix): (images, labels) -> (images, soft targets).
 MixupFn = Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
@@ -122,6 +125,7 @@ def train_one_epoch(
     drop_last: bool = False,
     on_optimizer_step: OnOptimizerStep | None = None,
     mixup_fn: MixupFn | None = None,
+    on_train_mode: OnTrainMode | None = None,
 ) -> TrainEpochResult:
     """Train `model` for one pass over `loader`: one optimizer step per `accum_steps` batches.
 
@@ -161,6 +165,8 @@ def train_one_epoch(
         mixup_fn: Mixup/CutMix over each (on-device) batch, ``(images, labels) -> (images,
             soft_targets)``; `criterion` must then accept soft targets. It may drop one sample
             from an odd-sized batch, which ``samples_seen`` reflects.
+        on_train_mode: called with `model` right after ``model.train()``, e.g. to keep a frozen
+            backbone's BatchNorm statistics and dropout in eval mode for a linear probe.
 
     Returns:
         `TrainEpochResult` — the sample-weighted ``mean_loss``, ``samples_seen``, ``seconds`` and
@@ -174,6 +180,8 @@ def train_one_epoch(
         scaler = torch.amp.GradScaler("cuda", enabled=amp)
 
     model.train()
+    if on_train_mode is not None:
+        on_train_mode(model)
     optimizer.zero_grad(set_to_none=True)
     running_mean = RunningMean()
     opt_steps = 0

@@ -55,11 +55,16 @@ from pcbi.train.optim import (
     schedule_steps,
     steps_per_epoch,
 )
+from pcbi.train.probe import apply_probe, set_probe_mode
 from pcbi.train.seeding import make_generator, seed_everything
 
 WANDB_GROUP = "s2_first"
 DEFAULT_OUT_DIR = Path("outputs")
 DEFAULT_META = Path("data/manifest_meta.json")
+CHECKPOINT_FILE = "checkpoint.pt"
+CHECKPOINT_TYPE = "model"  # W&B artifact type of the saved weights (Stage 6 times them)
+# A linear probe trains one layer: a higher LR than fine-tuning, and no layer-wise decay.
+PROBE_LR = 1e-3
 
 
 def pick_device() -> torch.device:
@@ -128,6 +133,46 @@ def report(logits: np.ndarray, labels: np.ndarray, run_dir: Path, eval_name: str
     return plot_path
 
 
+def apply_probe_overrides(cfg: TrainConfig) -> TrainConfig:
+    """With ``train.probe`` on: ``optim.lr = PROBE_LR`` and ``optim.layer_decay = None``."""
+    if not cfg.train.probe:
+        return cfg
+    optim = dataclasses.replace(cfg.optim, lr=PROBE_LR, layer_decay=None)
+    return dataclasses.replace(cfg, optim=optim)
+
+
+def drop_frozen_params(optimizer: torch.optim.Optimizer) -> int:
+    """Remove parameters with ``requires_grad=False`` from every group; returns how many went.
+
+    timm's weight-decay grouping already skips them; this keeps the optimizer exact whatever
+    path built it. Safe before the first step, while the optimizer holds no state.
+    """
+    removed = 0
+    for group in optimizer.param_groups:
+        kept = [p for p in group["params"] if p.requires_grad]
+        removed += len(group["params"]) - len(kept)
+        group["params"] = kept
+    return removed
+
+
+def save_checkpoint(
+    model: torch.nn.Module, cfg: TrainConfig, data_config: dict, path: Path
+) -> dict[str, Any]:
+    """Save the weights with what is needed to rebuild the model; returns the metadata."""
+    meta = {
+        "model": cfg.model,
+        "num_classes": len(CLASS_ORDER),
+        "class_order": list(CLASS_ORDER),
+        "input_size": list(data_config["input_size"]),
+        "mean": list(data_config["mean"]),
+        "std": list(data_config["std"]),
+        "interpolation": data_config.get("interpolation"),
+        "probe": cfg.train.probe,
+    }
+    torch.save({**meta, "state_dict": model.state_dict()}, path)
+    return meta
+
+
 def run_training(
     cfg: TrainConfig,
     manifest: Path,
@@ -141,6 +186,8 @@ def run_training(
     group: str = WANDB_GROUP,
     tags: list[str] | None = None,
     sweep: dict[str, str] | None = None,
+    run_label: str | None = None,
+    checkpoint: str | None = None,
 ) -> Path:
     """Train `cfg.model` on the train split, validating every epoch. Returns the run folder.
 
@@ -157,15 +204,29 @@ def run_training(
             `overfit_batch`.
         sweep: the option this run is one value of, as dotted key -> value; logged to the W&B
             config so `pcbi summarize` can group runs by it.
+        run_label: a name for this run's configuration (``"vit_s/ft"``), logged to the W&B
+            config; `pcbi summarize` labels rows by it, and `pcbi bench` resumes by it.
+        checkpoint: when set, save the final weights (the EMA's, if on) to ``checkpoint.pt`` in
+            the run folder and log them as a W&B artifact of this name, type ``"model"``.
     """
     import wandb  # lazily, like smoke.py: `pcbi --help` must not pay for it
+
+    probe = cfg.train.probe
+    cfg = apply_probe_overrides(cfg)
 
     # First, before the model is built: the new head's random init must come from this seed.
     seed_everything(cfg.seed)
     device = pick_device()
 
     model, data_config = build_model(cfg.model, pretrained=pretrained)
+    if cfg.input_size is not None:
+        # Mean, std and interpolation stay the backbone's; only the size is fixed.
+        data_config = {**data_config, "input_size": (3, cfg.input_size, cfg.input_size)}
     model.to(device)
+    if probe:
+        # Before the optimizer and the EMA exist: only the head is trainable from here on.
+        apply_probe(model)
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
     if overfit_batch is not None and cfg.aug is not None:
         # The overfit check is about memorising exact crops; augmentation would defeat it.
@@ -215,6 +276,8 @@ def run_training(
         eval_name = "val"
 
     optimizer = build_optimizer(model, cfg)
+    if probe:
+        drop_frozen_params(optimizer)
     accum_steps = cfg.train.accum_steps
     # The loop follows the loader: with drop_last it also drops a partial last accumulation group.
     spe = steps_per_epoch(
@@ -246,6 +309,8 @@ def run_training(
         "warmup_steps": warmup_steps,
         "total_steps": total_steps,
         "max_steps": max_steps,
+        "mode": "probe" if probe else "ft",
+        "trainable_params": trainable_params,
         "overfit_batch": overfit_batch,
         "device": device.type,
         "split_hash": split_hash(),
@@ -254,6 +319,10 @@ def run_training(
     if cfg.optim is not None:
         # Unused under optim: (AdamW, optim.lr); leaving them in would suggest SGD at 0.01.
         del run_config["optimizer"], run_config["lr"]
+    if probe:
+        run_config["probe_forced"] = {"optim.lr": PROBE_LR, "optim.layer_decay": None}
+    if run_label:
+        run_config["run_label"] = run_label
     if sweep:
         run_config["sweep"] = dict(sweep)
     run_tags = list(dict.fromkeys(tags or []))  # de-duplicated, order kept
@@ -284,8 +353,10 @@ def run_training(
             f"device {device.type} | train {len(train_loader.dataset)} | "
             f"{eval_name} {len(eval_loader.dataset)} | imbalance {cfg.imbalance.mode} | "
             f"{spe} optimizer steps/epoch, {total_steps} total, {warmup_steps} warmup | "
-            f"amp {amp} | accum {accum_steps}"
+            f"amp {amp} | accum {accum_steps} | "
+            f"{'probe' if probe else 'fine-tune'}, {trainable_params} trainable params"
         )
+        run.log({"epoch": 0, "train/trainable_params": trainable_params})
 
         steps_done = 0  # the global optimizer step count
 
@@ -322,6 +393,7 @@ def run_training(
                 drop_last=drop_last,
                 mixup_fn=mixup_fn,
                 on_optimizer_step=ema_updater,
+                on_train_mode=set_probe_mode if probe else None,
             )
             if ema_updater is not None:
                 ema_updater.end_epoch(train.optimizer_steps)
@@ -371,6 +443,24 @@ def run_training(
             if use_wandb:
                 artifact = wandb.Artifact(artifact_name(run.id), type=ARTIFACT_TYPE)
                 artifact.add_file(str(preds_path))
+                run.log_artifact(artifact)
+
+        if checkpoint:
+            weights = ema.module if ema is not None else model
+            ckpt_path = run_dir / CHECKPOINT_FILE
+            meta = save_checkpoint(weights, cfg, data_config, ckpt_path)
+            print(f"wrote {ckpt_path} ({'EMA' if ema is not None else 'model'} weights)")
+            if use_wandb:
+                artifact = wandb.Artifact(
+                    checkpoint,
+                    type=CHECKPOINT_TYPE,
+                    metadata={
+                        **meta,
+                        "run_id": run.id,
+                        "weights": "ema" if ema is not None else "model",
+                    },
+                )
+                artifact.add_file(str(ckpt_path))
                 run.log_artifact(artifact)
         return run_dir
     finally:

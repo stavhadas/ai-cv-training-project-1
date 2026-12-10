@@ -151,3 +151,33 @@ def test_with_ema_the_predictions_come_from_the_ema(crops, tmp_path, capsys):
     assert (run_dir / "val_preds.npz").is_file()
     assert "preds_from: ema" in (run_dir / "config.yaml").read_text(encoding="utf-8")
     assert "ema acc" in capsys.readouterr().out
+
+
+def test_a_probe_run_forces_its_lr_and_logs_its_mode(crops, tmp_path, capsys):
+    import yaml
+
+    from pcbi.train.config import OptimConfig
+
+    cfg = tiny_config(
+        optim=OptimConfig(lr=5e-4, weight_decay=0.05, layer_decay=0.75, epochs=1),
+        train=TrainLoopConfig(probe=True),
+        input_size=64,
+    )
+    run_dir = train(crops, tmp_path, cfg=cfg, max_steps=1, run_label="tiny/probe")
+
+    logged = yaml.safe_load((run_dir / "config.yaml").read_text(encoding="utf-8"))
+    assert logged["optim"]["lr"] == 1e-3
+    assert logged["optim"]["layer_decay"] is None
+    assert logged["mode"] == "probe"
+    assert logged["run_label"] == "tiny/probe"
+    assert logged["trainable_params"] == 4 * 512 + 4  # resnet18's head
+    assert logged["probe_forced"] == {"optim.lr": 1e-3, "optim.layer_decay": None}
+    assert "probe, 2052 trainable params" in capsys.readouterr().out
+
+
+def test_a_checkpoint_run_saves_the_final_weights(crops, tmp_path):
+    run_dir = train(crops, tmp_path, max_steps=1, checkpoint="ckpt-tiny")
+    saved = torch.load(run_dir / run_mod.CHECKPOINT_FILE, weights_only=False)
+    assert saved["model"] == TINY_MODEL
+    assert saved["class_order"] == list(CLASS_ORDER)
+    assert "fc.weight" in saved["state_dict"]
