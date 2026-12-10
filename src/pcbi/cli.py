@@ -1170,6 +1170,45 @@ def compare_curves(
 
 
 @app.command()
+def hooks(
+    model: str = typer.Option(..., "--model", help="timm model name, e.g. vit_small_patch16_224."),
+    img_size: int = typer.Option(224, "--img-size", help="Square input size to test."),
+    dynamic: bool = typer.Option(
+        False, "--dynamic", help="Create with dynamic_img_size=True (ViT): resample per forward."
+    ),
+    out: Path = typer.Option(Path("reports/hooks"), help="Folder for <model>_<size>.md."),
+    manifest: Path = typer.Option(DEFAULT_MANIFEST, help="manifest.csv from `pcbi make-crops`."),
+    crops_dir: Path = typer.Option(DEFAULT_CROPS_DIR, help="Folder holding the crop PNGs."),
+    pretrained: bool = typer.Option(
+        True, "--pretrained/--no-pretrained", help="Load pretrained weights (off: no download)."
+    ),
+) -> None:
+    """Run one val crop through a backbone with shape hooks; print and save the shape table."""
+    from pcbi.bench import hooks as hooks_mod
+
+    if img_size < 1:
+        typer.echo("--img-size must be positive.", err=True)
+        raise typer.Exit(code=2)
+    if not manifest.is_file():
+        typer.echo(f"No such manifest: {manifest}", err=True)
+        raise typer.Exit(code=1)
+    if not crops_dir.is_dir():
+        typer.echo(f"No such crops folder: {crops_dir}", err=True)
+        raise typer.Exit(code=1)
+    try:
+        result = hooks_mod.run_hooks(
+            model, img_size, dynamic, manifest, crops_dir, out, pretrained=pretrained
+        )
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(result.text)
+    if not result.ok:
+        typer.echo("(the model refused this input; the exception above is the result)")
+    typer.echo(f"wrote {result.path}")
+
+
+@app.command()
 def gallery(
     preds: Path = typer.Option(..., "--preds", help="val_preds.npz from a training run."),
     per_cell: int = typer.Option(8, "--per-cell", help="Most crops drawn in one matrix cell."),
